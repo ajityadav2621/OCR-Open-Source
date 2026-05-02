@@ -20,16 +20,44 @@ def allowed_file(filename: str) -> bool:
     return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
 
 
+def _build_response_data(data: dict) -> dict:
+    """
+    Return all structured fields.
+    full_id = model's full_id if present, else falls back to raw_text.
+    """
+    return {
+        "owner_code":      data.get("owner_code"),
+        "cylinder_number": data.get("cylinder_number"),
+        "full_id":         data.get("full_id") or data.get("raw_text"),
+        "gas_type":        data.get("gas_type"),
+    }
+
+
 # ─── Health Check ────────────────────────────────────────────────
 @ocr_bp.route("/health", methods=["GET"])
 def health():
-    """Check if API is running."""
+    """Check if API is running and show engine status."""
+    from extractor.fallback_router import get_engine_status
+    from config import ENGINE_PRIORITY
+    status = get_engine_status()
     return jsonify({
         "success": True,
         "status": "running",
         "version": "1.0.0",
-        "engines_available": ["gemini"]
+        "engine_priority": [e.strip() for e in ENGINE_PRIORITY],
+        "engine_status": status,
     }), 200
+
+
+@ocr_bp.route("/engines/reset", methods=["POST"])
+def reset_engines():
+    """Reset exhausted engines (e.g. after quota resets). Optional: pass {"engine": "groq"} to reset one."""
+    from extractor.fallback_router import reset_exhausted
+    body = request.get_json(silent=True) or {}
+    engine = body.get("engine", None)
+    reset_exhausted(engine)
+    from extractor.fallback_router import get_engine_status
+    return jsonify({"success": True, "engine_status": get_engine_status()}), 200
 
 
 # ─── Single Image OCR ─────────────────────────────────────────────
@@ -67,18 +95,12 @@ def extract():
         result = parse_response(raw, source_image=file.filename, engine=engine_used)
         data   = result.model_dump()
 
-        logger.info(f"Extracted: {data.get('full_id')} via {engine_used}")
+        logger.info(f"Extracted: {data.get('full_id') or data.get('raw_text', 'N/A')} via {engine_used}")
 
-        # ✅ Bug 2 fixed — only 4 fields returned
         return jsonify({
             "success":     True,
             "engine_used": engine_used,
-            "data": {
-                "owner_code":      data.get("owner_code"),
-                "cylinder_number": data.get("cylinder_number"),
-                "full_id":         data.get("full_id"),
-                "gas_type":        data.get("gas_type"),
-            }
+            "data": _build_response_data(data),
         }), 200
 
     except RuntimeError as e:
@@ -129,16 +151,10 @@ def extract_base64():
         result = parse_response(raw, source_image="base64_input", engine=engine_used)
         data   = result.model_dump()
 
-        # ✅ Only 4 fields returned
         return jsonify({
             "success":     True,
             "engine_used": engine_used,
-            "data": {
-                "owner_code":      data.get("owner_code"),
-                "cylinder_number": data.get("cylinder_number"),
-                "full_id":         data.get("full_id"),
-                "gas_type":        data.get("gas_type"),
-            }
+            "data": _build_response_data(data),
         }), 200
 
     except Exception as e:
@@ -181,14 +197,8 @@ def extract_batch():
             raw, engine_used = extract_with_fallback(b64, media_type, pil_img)
             result = parse_response(raw, source_image=file.filename, engine=engine_used)
 
-            # ✅ Bug 3 fixed — correct indentation
             d = result.model_dump()
-            results.append({
-                "owner_code":      d.get("owner_code"),
-                "cylinder_number": d.get("cylinder_number"),
-                "full_id":         d.get("full_id"),
-                "gas_type":        d.get("gas_type"),
-            })
+            results.append(_build_response_data(d))
 
         except Exception as e:
             failures.append({"file": file.filename, "error": str(e)})
