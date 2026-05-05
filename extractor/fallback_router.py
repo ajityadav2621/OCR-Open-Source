@@ -1,135 +1,149 @@
 """
-Smart fallback router — Groq first, auto-switches on rate-limit/quota exhaustion.
+Smart fallback router — proactive multi-key pool per engine.
 
-Priority (default): groq → gemini → ollama
+Flow per request:
+  1. Pick next available key from current engine pool
+     (available = not exhausted AND remaining_tokens >= threshold)
+  2. Send request → update key stats from response headers
+  3. If key goes below threshold → marked exhausted proactively,
+     next request automatically uses the next key
+  4. On hard 429 → mark key exhausted immediately
+  5. When all keys of an engine are exhausted → move to next engine
+  6. When all engines exhausted → raise RuntimeError
 
-How it works:
-  1. Try engines in ENGINE_PRIORITY order.
-  2. On a RATE-LIMIT / QUOTA error → mark engine as exhausted for this
-     process lifetime and immediately try the next one (no retry wait).
-  3. On any other transient error → log and fall through.
-  4. If all engines are exhausted or failed → raise RuntimeError.
-
-Rate-limit signals detected:
-  - HTTP 429 (Too Many Requests)
-  - groq.RateLimitError / groq._exceptions.RateLimitError
-  - google.api_core.exceptions.ResourceExhausted
-  - message contains "rate limit", "quota", "resource exhausted",
-    "too many requests", "tokens per", "requests per"
+Groq  → proactive switching via x-ratelimit-remaining-tokens header
+Gemini → reactive only (no token-remaining headers exposed)
 """
 
-from config import ENGINE_PRIORITY
-from extractor.engines import gemini_engine, groq_engine
-# from extractor.engines import ollama_engine   # uncomment to enable
+from config import ENGINE_PRIORITY, GROQ_API_KEYS, GEMINI_API_KEYS
+from extractor.key_pool import KeyPool
+from extractor.engines import groq_engine, gemini_engine
 from utils.logger import logger
 
-ENGINE_MAP = {
-    "gemini": gemini_engine,
-    "groq":   groq_engine,
-    # "ollama": ollama_engine,
+# One KeyPool per engine
+_pools: dict[str, KeyPool] = {
+    "groq":   KeyPool("groq",   GROQ_API_KEYS),
+    "gemini": KeyPool("gemini", GEMINI_API_KEYS),
 }
 
-# Engines marked exhausted (rate-limited) survive for the process lifetime.
-_exhausted: set = set()
+_ENGINE_MODULES = {
+    "groq":   groq_engine,
+    "gemini": gemini_engine,
+}
+
+# ── Rate-limit detection ──────────────────────────────────────────
 
 _RATE_LIMIT_PHRASES = (
-    "rate limit",
-    "ratelimit",
-    "quota",
-    "resource exhausted",
-    "too many requests",
-    "tokens per",
-    "requests per",
-    "exceeded",
-    "limit exceeded",
+    "rate limit", "ratelimit", "quota", "resource exhausted",
+    "too many requests", "tokens per", "requests per",
+    "exceeded", "limit exceeded", "429",
 )
 
 def _is_rate_limit(exc: Exception) -> bool:
-    """Return True if exc signals a rate-limit / quota-exhaustion."""
     try:
         import groq as _groq
         if isinstance(exc, _groq.RateLimitError):
             return True
     except ImportError:
         pass
-
     try:
         from google.api_core import exceptions as _gexc
         if isinstance(exc, _gexc.ResourceExhausted):
             return True
     except ImportError:
         pass
-
-    # HTTP 429 surfaced via httpx / requests
     status = getattr(exc, "status_code", None) or getattr(exc, "response", None)
     if status == 429:
         return True
     if hasattr(status, "status_code") and status.status_code == 429:
         return True
+    return any(phrase in str(exc).lower() for phrase in _RATE_LIMIT_PHRASES)
 
-    # Message-based heuristic
-    msg = str(exc).lower()
-    return any(phrase in msg for phrase in _RATE_LIMIT_PHRASES)
-
+# ── Core router ───────────────────────────────────────────────────
 
 def extract_with_fallback(b64: str, media_type: str, pil_image) -> tuple:
     """
-    Try each engine in ENGINE_PRIORITY order.
-    Returns: (raw_result, engine_name_used)
-    Raises:  RuntimeError when all engines fail / are exhausted.
+    Returns: (raw_text, engine_name)
+    Raises:  RuntimeError when all engines/keys are exhausted.
     """
-    active = [e.strip() for e in ENGINE_PRIORITY if e.strip() in ENGINE_MAP]
+    active_engines = [e.strip() for e in ENGINE_PRIORITY if e.strip() in _pools]
 
-    if not active:
-        raise RuntimeError("No valid engines configured in ENGINE_PRIORITY (.env)")
+    if not active_engines:
+        raise RuntimeError("No valid engines configured in ENGINE_PRIORITY")
 
     errors = []
 
-    for name in active:
-        if name in _exhausted:
-            logger.warning(f"[~] Skipping {name.upper()} — marked exhausted (rate-limited)")
-            errors.append(f"{name}: skipped (rate-limited / quota exhausted)")
+    for engine_name in active_engines:
+        pool   = _pools[engine_name]
+        module = _ENGINE_MODULES[engine_name]
+
+        if not pool.stats:
+            logger.warning(f"[~] {engine_name.upper()} — no API keys configured")
+            errors.append(f"{engine_name}: no keys configured")
             continue
 
-        engine = ENGINE_MAP[name]
-        try:
-            logger.info(f"[→] Trying engine: {name.upper()}")
-            result = engine.run(b64, media_type, pil_image)
-            logger.info(f"[✓] Success with engine: {name.upper()}")
-            return result, name
+        # Keep trying keys within this engine until pool is exhausted
+        while True:
+            key_stats = pool.next_available()
 
-        except Exception as exc:
-            if _is_rate_limit(exc):
+            if key_stats is None:                 
                 logger.warning(
-                    f"[✗] {name.upper()} rate-limited / quota exhausted — "
-                    f"marking exhausted, switching to next engine. Detail: {exc}"
+                    f"[~] All keys for {engine_name.upper()} exhausted "
+                    f"— moving to next engine"
                 )
-                _exhausted.add(name)
-                errors.append(f"{name}: rate-limited ({exc})")
-            else:
-                logger.warning(f"[✗] {name.upper()} failed: {exc}")
-                errors.append(f"{name}: {exc}")
+                break  # try next engine
+
+            logger.info(
+                f"[→] Trying {engine_name.upper()} {key_stats.label} "
+                f"(remaining_tokens={key_stats.remaining_tokens})"
+            )
+
+            try:
+                raw_text, headers = module.run(
+                    b64, media_type, pil_image,
+                    api_key=key_stats.key
+                )
+
+                # Update token stats from response headers (Groq only)
+                if headers:
+                    key_stats.update_from_headers(headers)
+
+                logger.info(f"[✓] Success — {engine_name.upper()} {key_stats.label}")
+                return raw_text, engine_name
+
+            except Exception as exc:
+                if _is_rate_limit(exc):
+                    key_stats.mark_rate_limited(str(exc))
+                    errors.append(f"{engine_name}/{key_stats.label}: rate-limited")
+                    # loop continues → picks next key in same engine
+                else:
+                    logger.warning(
+                        f"[✗] {engine_name.upper()} {key_stats.label} "
+                        f"non-rate-limit error: {exc}"
+                    )
+                    errors.append(f"{engine_name}/{key_stats.label}: {exc}")
+                    break  # non-rate-limit error → skip to next engine
 
     raise RuntimeError(
-        "All configured engines failed or are exhausted:\n" +
+        "All engines and keys failed or are exhausted:\n" +
         "\n".join(f"  • {e}" for e in errors)
     )
 
+# ── Status & reset ────────────────────────────────────────────────
 
 def get_engine_status() -> dict:
-    """Return current status of every configured engine. For /health endpoint."""
-    active = [e.strip() for e in ENGINE_PRIORITY if e.strip() in ENGINE_MAP]
-    return {
-        name: ("exhausted" if name in _exhausted else "available")
-        for name in active
-    }
+    """For the /health endpoint."""
+    active = [e.strip() for e in ENGINE_PRIORITY if e.strip() in _pools]
+    return {name: _pools[name].status() for name in active}
 
 
-def reset_exhausted(name: str = None):
-    """Manually un-exhaust an engine (or all if name=None)."""
-    if name:
-        _exhausted.discard(name)
-        logger.info(f"[reset] {name.upper()} marked available again")
+def reset_exhausted(engine_name: str = None):
+    """Reset one engine's keys or all engines."""
+    if engine_name:
+        if engine_name in _pools:
+            _pools[engine_name].reset_all()
+            logger.info(f"[reset] All keys for {engine_name.upper()} reset")
     else:
-        _exhausted.clear()
-        logger.info("[reset] All engines marked available again")
+        for pool in _pools.values():
+            pool.reset_all()
+        logger.info("[reset] All engine keys reset")
