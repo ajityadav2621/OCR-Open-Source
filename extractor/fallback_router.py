@@ -86,7 +86,7 @@ def extract_with_fallback(b64: str, media_type: str, pil_image) -> tuple:
         while True:
             key_stats = pool.next_available()
 
-            if key_stats is None:                 
+            if key_stats is None:
                 logger.warning(
                     f"[~] All keys for {engine_name.upper()} exhausted "
                     f"— moving to next engine"
